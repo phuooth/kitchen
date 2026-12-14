@@ -89,6 +89,7 @@ export default function HomePage() {
   const [freshnessTargetId, setFreshnessTargetId] = useState<string | null>(null);
   const [recipes, setRecipes] = useState<GeneratedRecipe[]>([]);
   const [isGeneratingRecipes, setIsGeneratingRecipes] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(0);
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
   const freshnessInputRef = useRef<HTMLInputElement | null>(null);
@@ -96,14 +97,11 @@ export default function HomePage() {
 
   // Load saved inventory from localStorage
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        setInventory(JSON.parse(saved));
-      }
-    } catch {
-      // Ignore storage errors in restricted browser modes
-    }
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 60_000);
+    return () => clearInterval(timer);
   }, []);
 
   // Persist inventory changes to localStorage
@@ -329,12 +327,13 @@ export default function HomePage() {
   };
 
   const handleSimulateGhostAge = (id: string) => {
+    const baseline = nowMs || Date.now();
     setInventory((prev) =>
       prev.map((item) =>
         item.id === id
           ? {
               ...item,
-              lastUsedAt: Date.now() - GHOST_THRESHOLD_MS - 1000,
+              lastUsedAt: baseline - GHOST_THRESHOLD_MS - 1000,
             }
           : item
       )
@@ -345,12 +344,14 @@ export default function HomePage() {
     setInventory((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const now = Date.now();
   const expiringItems = inventory.filter((i) => i.daysRemaining <= 3);
-  const ghostItems = inventory.filter(
-    (i) => i.category === "Pantry" && now - i.lastUsedAt > GHOST_THRESHOLD_MS
-  );
-
+  const ghostItems =
+    nowMs > 0
+      ? inventory.filter(
+          (i) => i.category === "Pantry" && nowMs - i.lastUsedAt > GHOST_THRESHOLD_MS
+        )
+      : [];
+  
   const handleGenerateRecipes = async () => {
     setIsGeneratingRecipes(true);
     setStatusMessage(null);
@@ -620,7 +621,7 @@ export default function HomePage() {
                   {filteredItems.map((item) => {
                     const isGhost =
                       item.category === "Pantry" &&
-                      now - item.lastUsedAt > GHOST_THRESHOLD_MS;
+                      nowMs - item.lastUsedAt > GHOST_THRESHOLD_MS;
                     const isExpiringSoon = item.daysRemaining <= 3;
 
                     return (
