@@ -21,7 +21,8 @@ const analyzedItemSchema = {
   properties: {
     name: {
       type: Type.STRING,
-      description: "Clean food item name",
+      description:
+        "Clean food item name in natural English while preserving any brand name in its native language (e.g., 'Madeta mléko polotučné' -> 'Madeta semi-skimmed milk')",
     },
     category: {
       type: Type.STRING,
@@ -43,7 +44,7 @@ const analyzedItemSchema = {
     },
     spatialHint: {
       type: Type.STRING,
-      description: "Optional brief storage location tip",
+      description: "Optional brief storage location tip in English",
     },
     freshnessScore: {
       type: Type.INTEGER,
@@ -137,7 +138,7 @@ export async function POST(req: Request) {
         },
       });
       parts.push({
-        text: "Assess the visual freshness of this food item on a scale of 1 to 10, indicate isProduce (true for fresh fruit, vegetable, or fresh herb; false otherwise), and estimate unopenedShelfLifeDays as the remaining days until spoilage. Return a single-item array matching the schema.",
+        text: "Assess the visual freshness of this food item on a scale of 1 to 10, provide its name in natural English (keeping any brand name in its native language), indicate isProduce (true for fresh fruit, vegetable, or fresh herb; false otherwise), and estimate unopenedShelfLifeDays as the remaining days until spoilage. Return a single-item array matching the schema.",
       });
     } else if (mode === "receipt") {
       const encodedImages =
@@ -163,7 +164,7 @@ export async function POST(req: Request) {
         });
       }
       parts.push({
-        text: "Extract all food and grocery items from the receipt or photo(s). Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.",
+        text: "Extract all food and grocery items from the receipt or photo(s). Translate the generic food/product descriptions into natural, standard English regardless of the language on the receipt or packaging (expand abbreviated receipt lines like Czech grocery receipts into clear English food names, and skip non-food items like bags or deposits), while keeping any brand names in their original native language (e.g., 'Madeta semi-skimmed milk'). Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint in English if helpful, and set freshnessScore from 1 to 10.",
       });
     } else {
       const textInput = (body.textInput || "").trim();
@@ -174,7 +175,7 @@ export async function POST(req: Request) {
         );
       }
       parts.push({
-        text: `Extract all food and grocery items mentioned in this text: "${textInput}". Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.`,
+        text: `Extract all food and grocery items mentioned in this text: "${textInput}". Translate the generic food/product descriptions into natural, standard English regardless of the input language, while keeping any brand names in their original native language. Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint in English if helpful, and set freshnessScore from 1 to 10.`,
       });
     }
 
