@@ -28,33 +28,6 @@ interface GeneratedRecipe {
   steps: string[];
 }
 
-interface SpeechRecognitionAlternativeLike {
-  transcript: string;
-}
-
-interface SpeechRecognitionResultLike {
-  0: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionEventLike {
-  results: ArrayLike<SpeechRecognitionResultLike>;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: (() => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-}
-
-interface SpeechRecognitionConstructorLike {
-  new (): SpeechRecognitionLike;
-}
-
 const STORAGE_KEY = "kitchen_ai_inventory_v1";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GHOST_THRESHOLD_MS = 60 * DAY_MS;
@@ -210,21 +183,11 @@ function isInventoryItem(value: unknown): value is InventoryItem {
   );
 }
 
-function getSpeechRecognitionConstructor(): SpeechRecognitionConstructorLike | null {
-  if (typeof window === "undefined") return null;
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionConstructorLike;
-    webkitSpeechRecognition?: SpeechRecognitionConstructorLike;
-  };
-  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
-}
-
 export default function HomePage() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [activeTab, setActiveTab] = useState<"scan" | "inventory">("scan");
   const [filterCategory, setFilterCategory] = useState<"All" | Category>("All");
-  const [voiceTranscript, setVoiceTranscript] = useState("");
-  const [isListening, setIsListening] = useState(false);
+  const [typedItems, setTypedItems] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [freshnessTargetId, setFreshnessTargetId] = useState<string | null>(null);
@@ -240,7 +203,6 @@ export default function HomePage() {
   const scanInputRef = useRef<HTMLInputElement | null>(null);
   const libraryInputRef = useRef<HTMLInputElement | null>(null);
   const freshnessInputRef = useRef<HTMLInputElement | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
   const effectiveNowMs = nowMs > 0 ? nowMs + simulatedDaysOffset * DAY_MS : 0;
 
@@ -351,7 +313,7 @@ export default function HomePage() {
     try {
       const extracted = await callAnalyzeApi(payload);
       if (extracted.length === 0) {
-        setStatusMessage("No food items detected. Try clearer lighting or speak again.");
+        setStatusMessage("No food items detected. Try clearer lighting or retype your items.");
         return;
       }
 
@@ -369,7 +331,7 @@ export default function HomePage() {
 
       setInventory((prev: InventoryItem[]) => [...newItems, ...prev]);
       setStatusMessage(`Added ${newItems.length} item(s) to your kitchen.`);
-      setVoiceTranscript("");
+      setTypedItems("");
       setActiveTab("inventory");
     } catch (err: unknown) {
       setStatusMessage(err instanceof Error ? err.message : "Failed to analyze input.");
@@ -394,46 +356,6 @@ export default function HomePage() {
     } catch {
       setStatusMessage("Could not process selected photo(s).");
     }
-  };
-
-  const toggleVoiceCapture = () => {
-    const SpeechRecognitionCtor = getSpeechRecognitionConstructor();
-    if (!SpeechRecognitionCtor) {
-      setStatusMessage(
-        "Voice recognition is not supported in this browser. Type items below instead."
-      );
-      return;
-    }
-
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsListening(false);
-      return;
-    }
-
-    const recognition = new SpeechRecognitionCtor();
-    recognition.lang = "en-US";
-    recognition.interimResults = false;
-    recognition.maxAlternatives = 1;
-
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
-      const spoken = event.results?.[0]?.[0]?.transcript || "";
-      setVoiceTranscript((prev: string) => (prev ? `${prev} ${spoken}` : spoken));
-    };
-
-    recognition.onerror = () => {
-      setIsListening(false);
-      setStatusMessage("Microphone error or permission denied.");
-    };
-
-    recognition.onend = () => {
-      setIsListening(false);
-    };
-
-    recognitionRef.current = recognition;
-    setIsListening(true);
-    setStatusMessage("Listening... speak the groceries you unpacked.");
-    recognition.start();
   };
 
   const handleMarkOpened = (id: string) => {
@@ -763,43 +685,20 @@ export default function HomePage() {
                 </div>
               </section>
 
-              {/* Section 2: Reading Out Loud */}
-              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4">
-                <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
-                  ... reading your items out loud
-                </h3>
-                <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
-                  Tap the microphone and read your groceries out loud as you put them away.
-                </p>
-
-                <button
-                  type="button"
-                  disabled={isLoading}
-                  onClick={toggleVoiceCapture}
-                  className={`w-full flex items-center justify-center rounded-xl font-semibold py-4 px-4 text-base sm:text-lg border transition ${
-                    isListening
-                      ? "bg-red-600 text-white border-red-600"
-                      : "bg-white text-stone-900 border-stone-300 hover:bg-stone-100"
-                  }`}
-                >
-                  {isListening ? "Stop Mic" : "Tap to Speak"}
-                </button>
-              </section>
-
-              {/* Section 3: Typing Them Out */}
+              {/* Section 2: Typing Them Out */}
               <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4">
                 <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
                   ... or typing them out
                 </h3>
                 <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
-                  Type your groceries below, or edit what you spoke out loud.
+                  Type your groceries below (or use your keyboard&apos;s built-in dictation).
                 </p>
 
                 <textarea
                   rows={3}
-                  value={voiceTranscript}
+                  value={typedItems}
                   onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
-                    setVoiceTranscript(e.target.value)
+                    setTypedItems(e.target.value)
                   }
                   placeholder="e.g., Just unpacked whole milk, baby spinach, chicken breast, and two cans of black beans..."
                   className="w-full rounded-xl border border-stone-300 bg-white p-4 text-base sm:text-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
@@ -807,11 +706,11 @@ export default function HomePage() {
 
                 <button
                   type="button"
-                  disabled={isLoading || !voiceTranscript.trim()}
+                  disabled={isLoading || !typedItems.trim()}
                   onClick={() =>
                     handleAddItems({
                       mode: "voice",
-                      textInput: voiceTranscript.trim(),
+                      textInput: typedItems.trim(),
                     })
                   }
                   className="w-full flex items-center justify-center rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 text-white font-semibold py-4 px-4 text-base sm:text-lg transition"
@@ -994,7 +893,7 @@ export default function HomePage() {
                     No items in {filterCategory === "All" ? "your kitchen" : filterCategory} yet
                   </p>
                   <p className="text-base text-stone-500">
-                    Switch to Add / Scan to snap a receipt, speak, or type your groceries.
+                    Switch to Add / Scan to snap a receipt or type your groceries.
                   </p>
                 </div>
               ) : (
