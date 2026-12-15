@@ -7,6 +7,7 @@ type Category = "Fridge" | "Freezer" | "Pantry";
 interface AnalyzedItem {
   name: string;
   category: Category;
+  isProduce: boolean;
   unopenedShelfLifeDays: number;
   openedShelfLifeDays: number;
   spatialHint?: string;
@@ -35,95 +36,9 @@ const HELVETICA_FONT = {
   fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
 };
 
-const PRODUCE_KEYWORDS = [
-  "tomato",
-  "tomatoes",
-  "apple",
-  "apples",
-  "banana",
-  "bananas",
-  "orange",
-  "oranges",
-  "lemon",
-  "lemons",
-  "lime",
-  "limes",
-  "berry",
-  "berries",
-  "strawberry",
-  "strawberries",
-  "blueberry",
-  "blueberries",
-  "raspberry",
-  "raspberries",
-  "grape",
-  "grapes",
-  "avocado",
-  "avocados",
-  "spinach",
-  "lettuce",
-  "kale",
-  "arugula",
-  "cucumber",
-  "cucumbers",
-  "carrot",
-  "carrots",
-  "potato",
-  "potatoes",
-  "onion",
-  "onions",
-  "garlic",
-  "pepper",
-  "peppers",
-  "bell pepper",
-  "broccoli",
-  "cauliflower",
-  "celery",
-  "mushroom",
-  "mushrooms",
-  "zucchini",
-  "peach",
-  "peaches",
-  "pear",
-  "pears",
-  "mango",
-  "mangoes",
-  "pineapple",
-  "melon",
-  "watermelon",
-  "herb",
-  "herbs",
-  "cilantro",
-  "parsley",
-  "basil",
-];
-
-const NON_PRODUCE_WORDS = [
-  "paste",
-  "sauce",
-  "puree",
-  "canned",
-  "can",
-  "jar",
-  "dried",
-  "powder",
-  "juice",
-  "chips",
-  "soup",
-  "ketchup",
-];
-
-function isProduceItem(name: string): boolean {
-  const normalized = name.toLowerCase();
-  if (NON_PRODUCE_WORDS.some((word: string) => normalized.includes(word))) {
-    return false;
-  }
-  return PRODUCE_KEYWORDS.some((keyword: string) => normalized.includes(keyword));
-}
-
 function canOpenItem(item: InventoryItem): boolean {
   if (item.isOpened) return false;
-  if (isProduceItem(item.name)) return false;
+  if (item.isProduce) return false;
   return item.openedShelfLifeDays > 0;
 }
 
@@ -172,6 +87,7 @@ function isInventoryItem(value: unknown): value is InventoryItem {
     (item.category === "Fridge" ||
       item.category === "Freezer" ||
       item.category === "Pantry") &&
+    (item.isProduce === undefined || typeof item.isProduce === "boolean") &&
     typeof item.unopenedShelfLifeDays === "number" &&
     typeof item.openedShelfLifeDays === "number" &&
     (item.spatialHint === undefined || typeof item.spatialHint === "string") &&
@@ -226,7 +142,12 @@ export default function HomePage() {
           if (!Array.isArray(parsed) || !parsed.every(isInventoryItem)) {
             throw new Error("Saved inventory has an invalid format.");
           }
-          setInventory(parsed);
+          setInventory(
+            parsed.map((item: InventoryItem): InventoryItem => ({
+              ...item,
+              isProduce: Boolean(item.isProduce),
+            }))
+          );
         }
         setIsInventoryLoaded(true);
       } catch (err: unknown) {
@@ -321,6 +242,7 @@ export default function HomePage() {
       const newItems: InventoryItem[] = extracted.map(
         (item: AnalyzedItem, idx: number): InventoryItem => ({
           ...item,
+          isProduce: Boolean(item.isProduce),
           id: `${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
           addedAt: now,
           lastUsedAt: now,
@@ -411,6 +333,10 @@ export default function HomePage() {
             item.id === targetId
               ? {
                   ...item,
+                  isProduce:
+                    typeof updated.isProduce === "boolean"
+                      ? updated.isProduce
+                      : item.isProduce,
                   freshnessScore: updated.freshnessScore,
                   unopenedShelfLifeDays: Math.max(1, remainingDays),
                   daysRemaining: remainingDays,
@@ -900,7 +826,7 @@ export default function HomePage() {
                 <div className="space-y-4">
                   {filteredItems.map((item: InventoryItem) => {
                     const isExpiringSoon = item.daysRemaining <= 3;
-                    const showFreshness = isProduceItem(item.name);
+                    const showFreshness = Boolean(item.isProduce);
                     const showOpened = canOpenItem(item);
                     const currentFreshness =
                       showFreshness && effectiveNowMs > 0

@@ -28,6 +28,11 @@ const analyzedItemSchema = {
       enum: ["Fridge", "Freezer", "Pantry"],
       description: "Best storage category for the item",
     },
+    isProduce: {
+      type: Type.BOOLEAN,
+      description:
+        "True if the item is fresh produce (fresh fruit, vegetable, or fresh herb); false for packaged, canned, jarred, dried, or processed foods",
+    },
     unopenedShelfLifeDays: {
       type: Type.INTEGER,
       description: "Estimated shelf life in days when unopened",
@@ -48,6 +53,7 @@ const analyzedItemSchema = {
   required: [
     "name",
     "category",
+    "isProduce",
     "unopenedShelfLifeDays",
     "openedShelfLifeDays",
     "freshnessScore",
@@ -131,7 +137,7 @@ export async function POST(req: Request) {
         },
       });
       parts.push({
-        text: "Assess the visual freshness of this food item on a scale of 1 to 10, and estimate unopenedShelfLifeDays as the remaining days until spoilage. Return a single-item array matching the schema.",
+        text: "Assess the visual freshness of this food item on a scale of 1 to 10, indicate isProduce (true for fresh fruit, vegetable, or fresh herb; false otherwise), and estimate unopenedShelfLifeDays as the remaining days until spoilage. Return a single-item array matching the schema.",
       });
     } else if (mode === "receipt") {
       const encodedImages =
@@ -157,7 +163,7 @@ export async function POST(req: Request) {
         });
       }
       parts.push({
-        text: "Extract all food and grocery items from the receipt or photo(s). Categorize each as Fridge, Freezer, or Pantry, estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.",
+        text: "Extract all food and grocery items from the receipt or photo(s). Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.",
       });
     } else {
       const textInput = (body.textInput || "").trim();
@@ -168,7 +174,7 @@ export async function POST(req: Request) {
         );
       }
       parts.push({
-        text: `Extract all food and grocery items mentioned in this text: "${textInput}". Categorize each as Fridge, Freezer, or Pantry, estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.`,
+        text: `Extract all food and grocery items mentioned in this text: "${textInput}". Categorize each as Fridge, Freezer, or Pantry, set isProduce (true for fresh produce like fresh fruits, vegetables, and fresh herbs; false for packaged/canned/jarred/dried/processed items), estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.`,
       });
     }
 
