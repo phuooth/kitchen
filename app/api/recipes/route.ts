@@ -54,7 +54,7 @@ export async function POST(req: Request) {
 
     const prompt = [
       "Create up to 3 practical, quick recipes to prevent food waste and lower grocery costs.",
-      "Prioritize Expiring Soon items first so they do not spoil, and include Ghost Pantry items so forgotten ingredients get used.",
+      "Prioritize Expiring Soon items first so they do not spoil, and include Ghost Pantry items so forgotten ingredients get used. Not every item fitting the criteria has to be used, but try to use as many as possible.",
       "Assume basic household staples like salt, black pepper, cooking oil, water, and common spices are available.",
       `Expiring Soon items: ${expiringItems.length > 0 ? expiringItems.join(", ") : "None"}`,
       `Ghost Pantry items (unused 60+ days): ${ghostItems.length > 0 ? ghostItems.join(", ") : "None"}`,

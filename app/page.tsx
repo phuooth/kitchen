@@ -1,17 +1,6 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import {
-  Camera,
-  Mic,
-  MicOff,
-  PackageOpen,
-  Clock,
-  MapPin,
-  Trash2,
-  Sparkles,
-  RefreshCw,
-} from "lucide-react";
 
 type Category = "Fridge" | "Freezer" | "Pantry";
 
@@ -67,7 +56,159 @@ interface SpeechRecognitionConstructorLike {
 }
 
 const STORAGE_KEY = "kitchen_ai_inventory_v1";
-const GHOST_THRESHOLD_MS = 60 * 24 * 60 * 60 * 1000; // 60 days
+const DAY_MS = 24 * 60 * 60 * 1000;
+const GHOST_THRESHOLD_MS = 60 * DAY_MS;
+const HELVETICA_FONT = {
+  fontFamily: '"Helvetica Neue", Helvetica, Arial, sans-serif',
+};
+
+const PRODUCE_KEYWORDS = [
+  "tomato",
+  "tomatoes",
+  "apple",
+  "apples",
+  "banana",
+  "bananas",
+  "orange",
+  "oranges",
+  "lemon",
+  "lemons",
+  "lime",
+  "limes",
+  "berry",
+  "berries",
+  "strawberry",
+  "strawberries",
+  "blueberry",
+  "blueberries",
+  "raspberry",
+  "raspberries",
+  "grape",
+  "grapes",
+  "avocado",
+  "avocados",
+  "spinach",
+  "lettuce",
+  "kale",
+  "arugula",
+  "cucumber",
+  "cucumbers",
+  "carrot",
+  "carrots",
+  "potato",
+  "potatoes",
+  "onion",
+  "onions",
+  "garlic",
+  "pepper",
+  "peppers",
+  "bell pepper",
+  "broccoli",
+  "cauliflower",
+  "celery",
+  "mushroom",
+  "mushrooms",
+  "zucchini",
+  "peach",
+  "peaches",
+  "pear",
+  "pears",
+  "mango",
+  "mangoes",
+  "pineapple",
+  "melon",
+  "watermelon",
+  "herb",
+  "herbs",
+  "cilantro",
+  "parsley",
+  "basil",
+];
+
+const NON_PRODUCE_WORDS = [
+  "paste",
+  "sauce",
+  "puree",
+  "canned",
+  "can",
+  "jar",
+  "dried",
+  "powder",
+  "juice",
+  "chips",
+  "soup",
+  "ketchup",
+];
+
+function isProduceItem(name: string): boolean {
+  const normalized = name.toLowerCase();
+  if (NON_PRODUCE_WORDS.some((word: string) => normalized.includes(word))) {
+    return false;
+  }
+  return PRODUCE_KEYWORDS.some((keyword: string) => normalized.includes(keyword));
+}
+
+function canOpenItem(item: InventoryItem): boolean {
+  if (item.isOpened) return false;
+  if (isProduceItem(item.name)) return false;
+  return item.openedShelfLifeDays > 0;
+}
+
+function getCurrentFreshnessScore(
+  item: InventoryItem,
+  effectiveNowMs: number
+): number {
+  const totalShelfLife = Math.max(
+    1,
+    item.isOpened ? item.openedShelfLifeDays : item.unopenedShelfLifeDays
+  );
+  const realDaysElapsed = Math.max(
+    0,
+    Math.floor((effectiveNowMs - item.lastUsedAt) / DAY_MS)
+  );
+  const remainingDelta = Math.max(0, totalShelfLife - item.daysRemaining);
+  const totalDaysElapsed = Math.max(realDaysElapsed, remainingDelta);
+
+  const decayPerDay = 10 / totalShelfLife;
+  const decayedScore = Math.round(item.freshnessScore - totalDaysElapsed * decayPerDay);
+
+  if (item.daysRemaining <= 0) {
+    return 1;
+  }
+  return Math.max(1, Math.min(10, decayedScore));
+}
+
+function matchesIngredient(itemName: string, ingredientName: string): boolean {
+  const a = itemName.trim().toLowerCase();
+  const b = ingredientName.trim().toLowerCase();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.includes(b) || b.includes(a)) return true;
+  const singularA = a.replace(/e?s$/, "");
+  const singularB = b.replace(/e?s$/, "");
+  return singularA.length >= 3 && singularA === singularB;
+}
+
+function isInventoryItem(value: unknown): value is InventoryItem {
+  if (typeof value !== "object" || value === null) return false;
+
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.id === "string" &&
+    typeof item.name === "string" &&
+    (item.category === "Fridge" ||
+      item.category === "Freezer" ||
+      item.category === "Pantry") &&
+    typeof item.unopenedShelfLifeDays === "number" &&
+    typeof item.openedShelfLifeDays === "number" &&
+    (item.spatialHint === undefined || typeof item.spatialHint === "string") &&
+    typeof item.freshnessScore === "number" &&
+    typeof item.addedAt === "number" &&
+    typeof item.lastUsedAt === "number" &&
+    typeof item.isOpened === "boolean" &&
+    typeof item.daysRemaining === "number"
+  );
+}
 
 function getSpeechRecognitionConstructor(): SpeechRecognitionConstructorLike | null {
   if (typeof window === "undefined") return null;
@@ -88,48 +229,94 @@ export default function HomePage() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [freshnessTargetId, setFreshnessTargetId] = useState<string | null>(null);
   const [recipes, setRecipes] = useState<GeneratedRecipe[]>([]);
+  const [expandedRecipeKeys, setExpandedRecipeKeys] = useState<string[]>([]);
+  const [cookedRecipeKeys, setCookedRecipeKeys] = useState<string[]>([]);
   const [isGeneratingRecipes, setIsGeneratingRecipes] = useState(false);
   const [nowMs, setNowMs] = useState<number>(0);
+  const [simulatedDaysOffset, setSimulatedDaysOffset] = useState<number>(0);
+  const [daysInput, setDaysInput] = useState<string>("7");
+  const [isInventoryLoaded, setIsInventoryLoaded] = useState(false);
 
   const scanInputRef = useRef<HTMLInputElement | null>(null);
+  const libraryInputRef = useRef<HTMLInputElement | null>(null);
   const freshnessInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
-  // Load saved inventory from localStorage
+  const effectiveNowMs = nowMs > 0 ? nowMs + simulatedDaysOffset * DAY_MS : 0;
+
   useEffect(() => {
-    setNowMs(Date.now());
+    const initialUpdate = setTimeout(() => setNowMs(Date.now()), 0);
     const timer = setInterval(() => {
       setNowMs(Date.now());
     }, 60_000);
-    return () => clearInterval(timer);
+    return () => {
+      clearTimeout(initialUpdate);
+      clearInterval(timer);
+    };
   }, []);
 
-  // Persist inventory changes to localStorage
   useEffect(() => {
+    const loadTimer = setTimeout(() => {
+      try {
+        const savedInventory = localStorage.getItem(STORAGE_KEY);
+        if (savedInventory) {
+          const parsed: unknown = JSON.parse(savedInventory);
+          if (!Array.isArray(parsed) || !parsed.every(isInventoryItem)) {
+            throw new Error("Saved inventory has an invalid format.");
+          }
+          setInventory(parsed);
+        }
+        setIsInventoryLoaded(true);
+      } catch (err: unknown) {
+        setStatusMessage(
+          err instanceof Error
+            ? `Could not load saved items: ${err.message}`
+            : "Could not load saved items."
+        );
+      }
+    }, 0);
+    return () => clearTimeout(loadTimer);
+  }, []);
+
+  useEffect(() => {
+    if (!isInventoryLoaded) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(inventory));
-    } catch {
-      // Ignore storage errors
+    } catch (err: unknown) {
+      setTimeout(
+        () =>
+          setStatusMessage(
+            err instanceof Error
+              ? `Could not save items: ${err.message}`
+              : "Could not save items."
+          ),
+        0
+      );
     }
-  }, [inventory]);
+  }, [inventory, isInventoryLoaded]);
 
   const convertFileToBase64 = (
     file: File
   ): Promise<{ base64: string; mimeType: string }> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = String(reader.result || "");
-        const commaIndex = result.indexOf(",");
-        const base64 = commaIndex >= 0 ? result.slice(commaIndex + 1) : result;
-        resolve({
-          base64,
-          mimeType: file.type || "image/jpeg",
-        });
-      };
-      reader.onerror = () => reject(new Error("Could not read image file."));
-      reader.readAsDataURL(file);
-    });
+    return new Promise(
+      (
+        resolve: (value: { base64: string; mimeType: string }) => void,
+        reject: (reason?: unknown) => void
+      ) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || "");
+          const commaIndex = result.indexOf(",");
+          const base64 = commaIndex >= 0 ? result.slice(commaIndex + 1) : result;
+          resolve({
+            base64,
+            mimeType: file.type || "image/jpeg",
+          });
+        };
+        reader.onerror = () => reject(new Error("Could not read image file."));
+        reader.readAsDataURL(file);
+      }
+    );
   };
 
   const callAnalyzeApi = async (payload: {
@@ -137,6 +324,7 @@ export default function HomePage() {
     textInput?: string;
     imageBase64?: string;
     mimeType?: string;
+    images?: Array<{ base64: string; mimeType: string }>;
   }): Promise<AnalyzedItem[]> => {
     const res = await fetch("/api/analyze", {
       method: "POST",
@@ -144,7 +332,7 @@ export default function HomePage() {
       body: JSON.stringify(payload),
     });
 
-    const data = await res.json();
+    const data = (await res.json()) as { error?: string; items?: AnalyzedItem[] };
     if (!res.ok) {
       throw new Error(data.error || "API request failed");
     }
@@ -156,6 +344,7 @@ export default function HomePage() {
     textInput?: string;
     imageBase64?: string;
     mimeType?: string;
+    images?: Array<{ base64: string; mimeType: string }>;
   }) => {
     setIsLoading(true);
     setStatusMessage(null);
@@ -166,21 +355,23 @@ export default function HomePage() {
         return;
       }
 
-      const now = Date.now();
-      const newItems: InventoryItem[] = extracted.map((item, idx) => ({
-        ...item,
-        id: `${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-        addedAt: now,
-        lastUsedAt: now,
-        isOpened: false,
-        daysRemaining: Math.max(1, item.unopenedShelfLifeDays),
-      }));
+      const now = effectiveNowMs || Date.now();
+      const newItems: InventoryItem[] = extracted.map(
+        (item: AnalyzedItem, idx: number): InventoryItem => ({
+          ...item,
+          id: `${now}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          addedAt: now,
+          lastUsedAt: now,
+          isOpened: false,
+          daysRemaining: Math.max(1, item.unopenedShelfLifeDays),
+        })
+      );
 
-      setInventory((prev) => [...newItems, ...prev]);
+      setInventory((prev: InventoryItem[]) => [...newItems, ...prev]);
       setStatusMessage(`Added ${newItems.length} item(s) to your kitchen.`);
       setVoiceTranscript("");
       setActiveTab("inventory");
-    } catch (err) {
+    } catch (err: unknown) {
       setStatusMessage(err instanceof Error ? err.message : "Failed to analyze input.");
     } finally {
       setIsLoading(false);
@@ -188,19 +379,20 @@ export default function HomePage() {
   };
 
   const handleScanFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files: File[] = Array.from(e.target.files || []);
     e.target.value = "";
-    if (!file) return;
+    if (files.length === 0) return;
 
     try {
-      const { base64, mimeType } = await convertFileToBase64(file);
+      const encodedImages = await Promise.all(
+        files.map((file: File) => convertFileToBase64(file))
+      );
       await handleAddItems({
         mode: "receipt",
-        imageBase64: base64,
-        mimeType,
+        images: encodedImages,
       });
     } catch {
-      setStatusMessage("Could not process photo.");
+      setStatusMessage("Could not process selected photo(s).");
     }
   };
 
@@ -224,9 +416,9 @@ export default function HomePage() {
     recognition.interimResults = false;
     recognition.maxAlternatives = 1;
 
-    recognition.onresult = (event) => {
+    recognition.onresult = (event: SpeechRecognitionEventLike) => {
       const spoken = event.results?.[0]?.[0]?.transcript || "";
-      setVoiceTranscript((prev) => (prev ? `${prev} ${spoken}` : spoken));
+      setVoiceTranscript((prev: string) => (prev ? `${prev} ${spoken}` : spoken));
     };
 
     recognition.onerror = () => {
@@ -245,32 +437,18 @@ export default function HomePage() {
   };
 
   const handleMarkOpened = (id: string) => {
-    const now = Date.now();
-    setInventory((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              isOpened: true,
-              lastUsedAt: now,
-              daysRemaining: Math.min(item.daysRemaining, item.openedShelfLifeDays),
-            }
-          : item
-      )
-    );
-  };
-
-  const handleUseItem = (id: string) => {
-    const now = Date.now();
-    setInventory((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              lastUsedAt: now,
-              daysRemaining: Math.max(0, item.daysRemaining - 1),
-            }
-          : item
+    const now = effectiveNowMs || Date.now();
+    setInventory((prev: InventoryItem[]) =>
+      prev.map(
+        (item: InventoryItem): InventoryItem =>
+          item.id === id
+            ? {
+                ...item,
+                isOpened: true,
+                lastUsedAt: now,
+                daysRemaining: Math.min(item.daysRemaining, item.openedShelfLifeDays),
+              }
+            : item
       )
     );
   };
@@ -303,70 +481,106 @@ export default function HomePage() {
         return;
       }
 
-      const now = Date.now();
-      setInventory((prev) =>
-        prev.map((item) =>
-          item.id === targetId
-            ? {
-                ...item,
-                freshnessScore: updated.freshnessScore,
-                daysRemaining: Math.max(0, updated.unopenedShelfLifeDays),
-                lastUsedAt: now,
-              }
-            : item
+      const now = effectiveNowMs || Date.now();
+      const remainingDays = Math.max(0, updated.unopenedShelfLifeDays);
+      setInventory((prev: InventoryItem[]) =>
+        prev.map(
+          (item: InventoryItem): InventoryItem =>
+            item.id === targetId
+              ? {
+                  ...item,
+                  freshnessScore: updated.freshnessScore,
+                  unopenedShelfLifeDays: Math.max(1, remainingDays),
+                  daysRemaining: remainingDays,
+                  lastUsedAt: now,
+                }
+              : item
         )
       );
       setStatusMessage(
-        `Updated freshness score to ${updated.freshnessScore}/10 (${updated.unopenedShelfLifeDays}d left).`
+        `Updated freshness score to ${updated.freshnessScore}/10 (${remainingDays}d left).`
       );
-    } catch (err) {
+    } catch (err: unknown) {
       setStatusMessage(err instanceof Error ? err.message : "Freshness check failed.");
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleSimulateGhostAge = (id: string) => {
-    const baseline = nowMs || Date.now();
-    setInventory((prev) =>
-      prev.map((item) =>
-        item.id === id
-          ? {
-              ...item,
-              lastUsedAt: baseline - GHOST_THRESHOLD_MS - 1000,
-            }
-          : item
+  const handleSimulatePassedDays = () => {
+    const parsedDays = Math.floor(Number(daysInput));
+    if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+      setStatusMessage("Enter a valid number of days greater than 0.");
+      return;
+    }
+
+    setSimulatedDaysOffset((prev: number) => prev + parsedDays);
+    setInventory((prev: InventoryItem[]) =>
+      prev.map(
+        (item: InventoryItem): InventoryItem => ({
+          ...item,
+          daysRemaining: Math.max(0, item.daysRemaining - parsedDays),
+        })
       )
+    );
+    setStatusMessage(
+      `Simulated ${parsedDays} day(s) passing across your kitchen (total simulated: +${simulatedDaysOffset + parsedDays}d).`
     );
   };
 
-  const handleDeleteItem = (id: string) => {
-    setInventory((prev) => prev.filter((item) => item.id !== id));
+  const handleResetSimulatedTime = () => {
+    if (simulatedDaysOffset === 0) return;
+    setInventory((prev: InventoryItem[]) =>
+      prev.map(
+        (item: InventoryItem): InventoryItem => ({
+          ...item,
+          daysRemaining: Math.min(
+            item.isOpened ? item.openedShelfLifeDays : item.unopenedShelfLifeDays,
+            item.daysRemaining + simulatedDaysOffset
+          ),
+        })
+      )
+    );
+    setSimulatedDaysOffset(0);
+    setStatusMessage("Reset simulated time back to present day.");
   };
 
-  const expiringItems = inventory.filter((i) => i.daysRemaining <= 3);
+  const handleFinishItem = (id: string) => {
+    setInventory((prev: InventoryItem[]) =>
+      prev.filter((item: InventoryItem) => item.id !== id)
+    );
+  };
+
+  const expiringItems = inventory.filter((i: InventoryItem) => i.daysRemaining <= 3);
   const ghostItems =
-    nowMs > 0
+    effectiveNowMs > 0
       ? inventory.filter(
-          (i) => i.category === "Pantry" && nowMs - i.lastUsedAt > GHOST_THRESHOLD_MS
+          (i: InventoryItem) =>
+            i.category === "Pantry" &&
+            effectiveNowMs - i.lastUsedAt > GHOST_THRESHOLD_MS
         )
       : [];
-  
+
   const handleGenerateRecipes = async () => {
     setIsGeneratingRecipes(true);
     setStatusMessage(null);
+    setExpandedRecipeKeys([]);
+    setCookedRecipeKeys([]);
     try {
       const res = await fetch("/api/recipes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          expiringItems: expiringItems.map((i) => i.name),
-          ghostItems: ghostItems.map((i) => i.name),
-          allItems: inventory.map((i) => i.name),
+          expiringItems: expiringItems.map((i: InventoryItem) => i.name),
+          ghostItems: ghostItems.map((i: InventoryItem) => i.name),
+          allItems: inventory.map((i: InventoryItem) => i.name),
         }),
       });
 
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        recipes?: GeneratedRecipe[];
+      };
       if (!res.ok) {
         throw new Error(data.error || "Could not generate recipes.");
       }
@@ -375,34 +589,80 @@ export default function HomePage() {
       if (!Array.isArray(data.recipes) || data.recipes.length === 0) {
         setStatusMessage("No recipes returned. Try adding more items first.");
       }
-    } catch (err) {
+    } catch (err: unknown) {
       setStatusMessage(err instanceof Error ? err.message : "Recipe generation failed.");
     } finally {
       setIsGeneratingRecipes(false);
     }
   };
 
-  const filteredItems = inventory.filter((item) =>
+  const handleViewInstructions = (recipeKey: string) => {
+    setExpandedRecipeKeys((prev: string[]) =>
+      prev.includes(recipeKey) ? prev : [...prev, recipeKey]
+    );
+  };
+
+  const handleSelectRecipe = (recipe: GeneratedRecipe, recipeKey: string) => {
+    const matchedIds = new Set<string>();
+    const removedNames: string[] = [];
+
+    for (const ingredient of recipe.usedIngredients) {
+      const match = inventory.find(
+        (item: InventoryItem) =>
+          !matchedIds.has(item.id) && matchesIngredient(item.name, ingredient)
+      );
+      if (match) {
+        matchedIds.add(match.id);
+        removedNames.push(match.name);
+      }
+    }
+
+    if (matchedIds.size > 0) {
+      setInventory((prev: InventoryItem[]) =>
+        prev.filter((item: InventoryItem) => !matchedIds.has(item.id))
+      );
+      setStatusMessage(
+        `Chose "${recipe.title}" and removed ${removedNames.join(", ")} from your kitchen.`
+      );
+    } else {
+      setStatusMessage(
+        `Chose "${recipe.title}". None of its listed ingredients were still in your kitchen.`
+      );
+    }
+
+    setCookedRecipeKeys((prev: string[]) =>
+      prev.includes(recipeKey) ? prev : [...prev, recipeKey]
+    );
+  };
+
+  const handleCloseRecipes = () => {
+    setRecipes([]);
+    setExpandedRecipeKeys([]);
+    setCookedRecipeKeys([]);
+  };
+
+  const filteredItems = inventory.filter((item: InventoryItem) =>
     filterCategory === "All" ? true : item.category === filterCategory
   );
 
   return (
-    <main className="min-h-screen bg-stone-50 text-stone-900">
-      <div className="mx-auto max-w-md min-h-screen flex flex-col bg-white shadow-sm border-x border-stone-200">
+    <main style={HELVETICA_FONT} className="min-h-screen bg-stone-50 text-stone-900">
+      <div className="mx-auto max-w-xl min-h-screen flex flex-col bg-white shadow-sm border-x border-stone-200">
         {/* Header */}
-        <header className="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-stone-200 px-4 py-3">
-          <div className="flex items-center justify-between">
+        <header className="sticky top-0 z-10 bg-white/95 backdrop-blur border-b border-stone-200 px-5 py-4">
+          <div className="flex items-center justify-between gap-3">
             <div>
-              <h1 className="text-lg font-bold tracking-tight">KitchenAI</h1>
-              <p className="text-xs text-stone-500">
-                {inventory.length} items · {expiringItems.length} expiring soon · {ghostItems.length} ghost
+              <h1 className="text-2xl font-bold tracking-tight">kitch</h1>
+              <p className="text-sm sm:text-base text-stone-600">
+                {inventory.length} item(s) · {expiringItems.length} expiring soon
+                {simulatedDaysOffset > 0 ? ` · +${simulatedDaysOffset}d simulated` : ""}
               </p>
             </div>
-            <div className="flex rounded-lg bg-stone-100 p-1 text-xs font-medium">
+            <div className="flex rounded-xl bg-stone-100 p-1 text-sm sm:text-base font-semibold">
               <button
                 type="button"
                 onClick={() => setActiveTab("scan")}
-                className={`px-3 py-1.5 rounded-md transition ${
+                className={`px-4 py-2 rounded-lg transition ${
                   activeTab === "scan"
                     ? "bg-white text-stone-900 shadow-xs"
                     : "text-stone-600"
@@ -413,7 +673,7 @@ export default function HomePage() {
               <button
                 type="button"
                 onClick={() => setActiveTab("inventory")}
-                className={`px-3 py-1.5 rounded-md transition ${
+                className={`px-4 py-2 rounded-lg transition ${
                   activeTab === "inventory"
                     ? "bg-white text-stone-900 shadow-xs"
                     : "text-stone-600"
@@ -425,25 +685,32 @@ export default function HomePage() {
           </div>
 
           {statusMessage && (
-            <div className="mt-2 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-900">
+            <div className="mt-3 rounded-xl bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-sm sm:text-base text-emerald-900">
               {statusMessage}
             </div>
           )}
 
           {isLoading && (
-            <div className="mt-2 flex items-center gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
-              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              Analyzing with Gemini...
+            <div className="mt-3 rounded-xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-sm sm:text-base text-amber-900">
+              Loading items...
             </div>
           )}
         </header>
 
-        {/* Hidden file inputs for native mobile camera */}
+        {/* Hidden file inputs for native mobile camera, photo library, and freshness check */}
         <input
           ref={scanInputRef}
           type="file"
           accept="image/*"
           capture="environment"
+          onChange={handleScanFileChange}
+          className="hidden"
+        />
+        <input
+          ref={libraryInputRef}
+          type="file"
+          accept="image/*"
+          multiple
           onChange={handleScanFileChange}
           className="hidden"
         />
@@ -457,71 +724,85 @@ export default function HomePage() {
         />
 
         {/* Main Content */}
-        <div className="flex-1 p-4 space-y-4">
+        <div className="flex-1 p-5 space-y-6">
           {activeTab === "scan" ? (
             <>
-              {/* Camera Scan Card */}
-              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Camera className="h-5 w-5 text-emerald-700" />
-                  <h2 className="font-semibold text-sm">Scan Receipt or Fridge Shelf</h2>
-                </div>
-                <p className="text-xs text-stone-600">
-                  Snap a grocery receipt or fridge shelf. Gemini extracts food items,
-                  categories, and unopened vs. opened shelf-life estimates.
-                </p>
-                <button
-                  type="button"
-                  disabled={isLoading}
-                  onClick={() => scanInputRef.current?.click()}
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-medium py-3 px-4 text-sm transition"
-                >
-                  <Camera className="h-4 w-4" />
-                  Open Camera to Scan
-                </button>
-              </section>
+              <div className="pt-1">
+                <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-stone-900 leading-tight">
+                  add your items by ...
+                </h2>
+              </div>
 
-              {/* Voice Unpacking Card */}
-              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Mic className="h-5 w-5 text-stone-800" />
-                  <h2 className="font-semibold text-sm">Voice Unpacking Note</h2>
-                </div>
-                <p className="text-xs text-stone-600">
-                  Speak naturally as you put groceries away, or type items below.
+              {/* Section 1: Scanning */}
+              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4">
+                <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
+                  ... scanning your receipt or items
+                </h3>
+                <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
+                  Snap a photo or pick multiple pictures from your library. Gemini extracts
+                  food items, categories, and shelf-life estimates.
                 </p>
 
-                <div className="flex gap-2">
+                <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
                     disabled={isLoading}
-                    onClick={toggleVoiceCapture}
-                    className={`flex-1 flex items-center justify-center gap-2 rounded-xl font-medium py-2.5 px-3 text-sm border transition ${
-                      isListening
-                        ? "bg-red-600 text-white border-red-600"
-                        : "bg-white text-stone-900 border-stone-300 hover:bg-stone-100"
-                    }`}
+                    onClick={() => scanInputRef.current?.click()}
+                    className="flex items-center justify-center rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-semibold py-4 px-4 text-base sm:text-lg transition"
                   >
-                    {isListening ? (
-                      <>
-                        <MicOff className="h-4 w-4" />
-                        Stop Mic
-                      </>
-                    ) : (
-                      <>
-                        <Mic className="h-4 w-4" />
-                        Speak Groceries
-                      </>
-                    )}
+                    Camera
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => libraryInputRef.current?.click()}
+                    className="flex items-center justify-center rounded-xl bg-white hover:bg-stone-100 border border-stone-300 disabled:opacity-50 text-stone-900 font-semibold py-4 px-4 text-base sm:text-lg transition"
+                  >
+                    Photo Library
                   </button>
                 </div>
+              </section>
+
+              {/* Section 2: Reading Out Loud */}
+              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4">
+                <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
+                  ... reading your items out loud
+                </h3>
+                <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
+                  Tap the microphone and read your groceries out loud as you put them away.
+                </p>
+
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={toggleVoiceCapture}
+                  className={`w-full flex items-center justify-center rounded-xl font-semibold py-4 px-4 text-base sm:text-lg border transition ${
+                    isListening
+                      ? "bg-red-600 text-white border-red-600"
+                      : "bg-white text-stone-900 border-stone-300 hover:bg-stone-100"
+                  }`}
+                >
+                  {isListening ? "Stop Mic" : "Tap to Speak"}
+                </button>
+              </section>
+
+              {/* Section 3: Typing Them Out */}
+              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4">
+                <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
+                  ... or typing them out
+                </h3>
+                <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
+                  Type your groceries below, or edit what you spoke out loud.
+                </p>
 
                 <textarea
                   rows={3}
                   value={voiceTranscript}
-                  onChange={(e) => setVoiceTranscript(e.target.value)}
+                  onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                    setVoiceTranscript(e.target.value)
+                  }
                   placeholder="e.g., Just unpacked whole milk, baby spinach, chicken breast, and two cans of black beans..."
-                  className="w-full rounded-xl border border-stone-300 bg-white p-3 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  className="w-full rounded-xl border border-stone-300 bg-white p-4 text-base sm:text-lg focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
 
                 <button
@@ -533,192 +814,272 @@ export default function HomePage() {
                       textInput: voiceTranscript.trim(),
                     })
                   }
-                  className="w-full flex items-center justify-center gap-2 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 text-white font-medium py-3 px-4 text-sm transition"
+                  className="w-full flex items-center justify-center rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-40 text-white font-semibold py-4 px-4 text-base sm:text-lg transition"
                 >
-                  <Sparkles className="h-4 w-4" />
                   Add Items to Kitchen
                 </button>
               </section>
             </>
           ) : (
             <>
-              {/* Category Filter Pills */}
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {(["All", "Fridge", "Freezer", "Pantry"] as const).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setFilterCategory(cat)}
-                    className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap border transition ${
-                      filterCategory === cat
-                        ? "bg-stone-900 text-white border-stone-900"
-                        : "bg-white text-stone-700 border-stone-200 hover:bg-stone-100"
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
+              <div className="pt-1">
+                <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-stone-900 leading-tight">
+                  your kitchen ...
+                </h2>
               </div>
 
-              {/* Rescue Recipes Trigger */}
-              <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
+              {/* Global Passed Time Simulation */}
+              <section className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-stone-900">Rescue Recipes</h2>
-                    <p className="text-xs text-stone-600">
-                      Targets {expiringItems.length} expiring item(s) and {ghostItems.length} ghost pantry item(s).
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isGeneratingRecipes || inventory.length === 0}
-                    onClick={handleGenerateRecipes}
-                    className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-xs font-medium px-3 py-2 transition"
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {isGeneratingRecipes ? "Thinking..." : "Rescue Meals"}
-                  </button>
+                  <h3 className="text-lg sm:text-xl font-bold text-stone-900">
+                    simulate passed time
+                  </h3>
+                  {simulatedDaysOffset > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetSimulatedTime}
+                      className="rounded-lg bg-white hover:bg-stone-100 border border-stone-300 px-3 py-1.5 text-sm font-semibold text-stone-800 transition"
+                    >
+                      Reset (+{simulatedDaysOffset}d)
+                    </button>
+                  )}
                 </div>
 
-                {recipes.length > 0 && (
-                  <div className="space-y-2.5 pt-2 border-t border-amber-200">
-                    {recipes.map((recipe, idx) => (
-                      <div
-                        key={`${recipe.title}-${idx}`}
-                        className="rounded-xl bg-white border border-stone-200 p-3 space-y-1.5"
+                <div className="flex gap-2.5">
+                  <input
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={daysInput}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                      setDaysInput(e.target.value)
+                    }
+                    aria-label="Number of days to simulate"
+                    className="w-28 rounded-xl border border-stone-300 bg-white px-3.5 py-3 text-base sm:text-lg font-semibold text-stone-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSimulatePassedDays}
+                    className="flex-1 rounded-xl bg-stone-900 hover:bg-stone-800 text-white px-4 py-3 text-base sm:text-lg font-semibold transition"
+                  >
+                    Advance Days
+                  </button>
+                </div>
+              </section>
+
+              {/* Category Filter Pills */}
+              <div className="flex gap-2.5 overflow-x-auto pb-1">
+                {(["All", "Fridge", "Freezer", "Pantry"] as const).map(
+                  (cat: "All" | Category) => {
+                    const count =
+                      cat === "All"
+                        ? inventory.length
+                        : inventory.filter((i: InventoryItem) => i.category === cat).length;
+
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setFilterCategory(cat)}
+                        className={`px-4 py-2.5 rounded-full text-base font-semibold whitespace-nowrap border transition ${
+                          filterCategory === cat
+                            ? "bg-stone-900 text-white border-stone-900"
+                            : "bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100"
+                        }`}
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <h3 className="text-sm font-semibold text-stone-900">{recipe.title}</h3>
-                          <span className="text-[11px] font-medium text-stone-500">
-                            ~{recipe.prepMinutes} min
-                          </span>
-                        </div>
-                        {recipe.usedIngredients.length > 0 && (
-                          <p className="text-[11px] text-emerald-800 font-medium">
-                            Uses: {recipe.usedIngredients.join(", ")}
-                          </p>
-                        )}
-                        <ol className="list-decimal list-inside space-y-1 text-xs text-stone-700">
-                          {recipe.steps.map((step, stepIdx) => (
-                            <li key={stepIdx}>{step}</li>
-                          ))}
-                        </ol>
-                      </div>
-                    ))}
-                  </div>
+                        {cat} ({count})
+                      </button>
+                    );
+                  }
                 )}
               </div>
 
+              {/* Rescue Recipes Section */}
+              <section className="rounded-2xl border border-amber-200 bg-amber-50/70 p-5 space-y-4">
+                <div className="space-y-1">
+                  <h3 className="text-xl sm:text-2xl font-bold text-stone-900">
+                    ... rescue meals before they spoil
+                  </h3>
+                  <p className="text-base sm:text-lg text-stone-600 leading-relaxed">
+                    Uses your {expiringItems.length} expiring item(s) to suggest quick meals.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isGeneratingRecipes || inventory.length === 0}
+                  onClick={handleGenerateRecipes}
+                  className="w-full flex items-center justify-center rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white text-base sm:text-lg font-semibold py-4 px-4 transition"
+                >
+                  {isGeneratingRecipes ? "Finding Recipes..." : "Make a Meal"}
+                </button>
+
+                {recipes.length > 0 && (
+                  <div className="space-y-3 pt-3 border-t border-amber-200">
+                    {recipes.map((recipe: GeneratedRecipe, idx: number) => {
+                      const recipeKey = `${recipe.title}-${idx}`;
+                      const isExpanded = expandedRecipeKeys.includes(recipeKey);
+                      const isChosen = cookedRecipeKeys.includes(recipeKey);
+
+                      return (
+                        <div
+                          key={recipeKey}
+                          className={`rounded-xl bg-white border p-4 space-y-3 transition ${
+                            isChosen
+                              ? "border-emerald-600 ring-1 ring-emerald-600"
+                              : "border-stone-200"
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <h4 className="text-lg sm:text-xl font-bold text-stone-900">
+                              {recipe.title}
+                            </h4>
+                            <span className="shrink-0 rounded-lg bg-stone-100 px-2.5 py-1 text-sm font-semibold text-stone-600">
+                              ~{recipe.prepMinutes} min
+                            </span>
+                          </div>
+
+                          {recipe.usedIngredients.length > 0 && (
+                            <p className="text-sm sm:text-base text-emerald-800 font-semibold">
+                              Uses: {recipe.usedIngredients.join(", ")}
+                            </p>
+                          )}
+
+                          {!isExpanded ? (
+                            <button
+                              type="button"
+                              onClick={() => handleViewInstructions(recipeKey)}
+                              className="w-full rounded-xl bg-stone-100 hover:bg-stone-200 border border-stone-300 py-3 px-4 text-base font-semibold text-stone-900 transition"
+                            >
+                              View Instructions
+                            </button>
+                          ) : (
+                            <>
+                              <ol className="list-decimal list-inside space-y-1.5 text-base text-stone-700 leading-relaxed pt-1 border-t border-stone-100">
+                                {recipe.steps.map((step: string, stepIdx: number) => (
+                                  <li key={stepIdx}>{step}</li>
+                                ))}
+                              </ol>
+
+                              {!isChosen ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectRecipe(recipe, recipeKey)}
+                                  className="w-full rounded-xl bg-stone-900 hover:bg-stone-800 text-white py-3 px-4 text-base font-semibold transition"
+                                >
+                                  Select Recipe & Remove Used Items
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={handleCloseRecipes}
+                                  className="w-full rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-emerald-900 py-3 px-4 text-base font-semibold transition"
+                                >
+                                  Close Recipes
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Inventory Items List */}
               {filteredItems.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-stone-300 p-8 text-center space-y-2">
-                  <p className="text-sm font-medium text-stone-700">No items here yet</p>
-                  <p className="text-xs text-stone-500">
-                    Switch to Add / Scan to snap a receipt or speak your groceries.
+                <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-8 text-center space-y-2">
+                  <p className="text-xl font-bold text-stone-800">
+                    No items in {filterCategory === "All" ? "your kitchen" : filterCategory} yet
+                  </p>
+                  <p className="text-base text-stone-500">
+                    Switch to Add / Scan to snap a receipt, speak, or type your groceries.
                   </p>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {filteredItems.map((item) => {
-                    const isGhost =
-                      item.category === "Pantry" &&
-                      nowMs - item.lastUsedAt > GHOST_THRESHOLD_MS;
+                <div className="space-y-4">
+                  {filteredItems.map((item: InventoryItem) => {
                     const isExpiringSoon = item.daysRemaining <= 3;
+                    const showFreshness = isProduceItem(item.name);
+                    const showOpened = canOpenItem(item);
+                    const currentFreshness =
+                      showFreshness && effectiveNowMs > 0
+                        ? getCurrentFreshnessScore(item, effectiveNowMs)
+                        : item.freshnessScore;
 
                     return (
                       <div
                         key={item.id}
-                        className="rounded-2xl border border-stone-200 bg-white p-3.5 space-y-2.5 shadow-2xs"
+                        className="rounded-2xl border border-stone-200 bg-stone-50 p-5 space-y-4"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <h3 className="font-semibold text-sm">{item.name}</h3>
-                              <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-700">
-                                {item.category}
-                              </span>
-                              {item.isOpened && (
-                                <span className="rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-medium text-blue-800">
-                                  Opened
-                                </span>
-                              )}
-                              {isExpiringSoon && (
-                                <span className="rounded-md bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                                  Use Soon
-                                </span>
-                              )}
-                              {isGhost && (
-                                <span className="rounded-md bg-purple-50 border border-purple-200 px-2 py-0.5 text-[11px] font-medium text-purple-800">
-                                  Ghost Item
-                                </span>
-                              )}
-                            </div>
+                        <div className="space-y-2">
+                          <h3 className="font-bold text-xl sm:text-2xl text-stone-900 leading-snug">
+                            {item.name}
+                          </h3>
 
-                            <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-stone-600">
-                              <span className="flex items-center gap-1">
-                                <Clock className="h-3.5 w-3.5" />
-                                ~{item.daysRemaining}d left
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-lg bg-white border border-stone-200 px-3 py-1 text-sm font-semibold text-stone-700">
+                              {item.category}
+                            </span>
+                            {item.isOpened && (
+                              <span className="rounded-lg bg-blue-50 border border-blue-200 px-3 py-1 text-sm font-semibold text-blue-800">
+                                Opened
                               </span>
-                              <span>Freshness: {item.freshnessScore}/10</span>
-                            </div>
-
-                            {item.spatialHint && (
-                              <p className="mt-1 flex items-center gap-1 text-xs text-stone-500">
-                                <MapPin className="h-3.5 w-3.5 shrink-0" />
-                                {item.spatialHint}
-                              </p>
+                            )}
+                            {isExpiringSoon && (
+                              <span className="rounded-lg bg-amber-100 border border-amber-300 px-3 py-1 text-sm font-semibold text-amber-900">
+                                Use Soon
+                              </span>
                             )}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteItem(item.id)}
-                            aria-label={`Remove ${item.name}`}
-                            className="p-1.5 text-stone-400 hover:text-red-600 rounded-lg transition"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
+                          <div className="flex flex-wrap items-center gap-4 text-base text-stone-700 pt-0.5">
+                            <span className="font-medium">~{item.daysRemaining}d left</span>
+                            {showFreshness && (
+                              <span className="font-medium">
+                                Freshness: {currentFreshness}/10
+                              </span>
+                            )}
+                          </div>
+
+                          {item.spatialHint && (
+                            <p className="text-sm sm:text-base text-stone-500">
+                              {item.spatialHint}
+                            </p>
+                          )}
                         </div>
 
                         {/* Action Controls */}
-                        <div className="flex flex-wrap gap-2 pt-1 border-t border-stone-100 text-xs">
-                          {!item.isOpened && (
+                        <div className="grid grid-cols-2 gap-2.5 pt-3 border-t border-stone-200 text-sm sm:text-base">
+                          {showOpened && (
                             <button
                               type="button"
                               onClick={() => handleMarkOpened(item.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-stone-100 hover:bg-stone-200 px-2.5 py-1.5 font-medium text-stone-800 transition"
+                              className="flex items-center justify-center rounded-xl bg-white hover:bg-stone-100 border border-stone-300 px-3.5 py-3 font-semibold text-stone-900 transition"
                             >
-                              <PackageOpen className="h-3.5 w-3.5" />
-                              Mark Opened ({item.openedShelfLifeDays}d)
+                              Opened ({item.openedShelfLifeDays}d)
                             </button>
                           )}
 
-                          <button
-                            type="button"
-                            disabled={isLoading}
-                            onClick={() => triggerFreshnessCheck(item.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1.5 font-medium text-emerald-900 transition"
-                          >
-                            <Camera className="h-3.5 w-3.5" />
-                            Check Freshness
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleUseItem(item.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-stone-50 hover:bg-stone-100 border border-stone-200 px-2.5 py-1.5 font-medium text-stone-700 transition"
-                          >
-                            Used Some
-                          </button>
-
-                          {item.category === "Pantry" && !isGhost && (
+                          {showFreshness && (
                             <button
                               type="button"
-                              onClick={() => handleSimulateGhostAge(item.id)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-purple-50 hover:bg-purple-100 border border-purple-200 px-2.5 py-1.5 font-medium text-purple-900 transition"
+                              disabled={isLoading}
+                              onClick={() => triggerFreshnessCheck(item.id)}
+                              className="flex items-center justify-center rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 px-3.5 py-3 font-semibold text-white transition"
                             >
-                              Simulate +60d
+                              Freshness
                             </button>
                           )}
+
+                          <button
+                            type="button"
+                            onClick={() => handleFinishItem(item.id)}
+                            className="flex items-center justify-center rounded-xl bg-white hover:bg-red-50 border border-stone-300 hover:border-red-200 px-3.5 py-3 font-semibold text-stone-800 hover:text-red-700 transition"
+                          >
+                            Finished
+                          </button>
                         </div>
                       </div>
                     );
