@@ -1,6 +1,8 @@
 import {
   GoogleGenAI,
+  ThinkingLevel,
   Type,
+  type ContentListUnion,
   type GenerateContentConfig,
   type Part,
 } from "@google/genai";
@@ -8,60 +10,71 @@ import { NextResponse } from "next/server";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-const MODELS_TO_TRY = ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"];
+const MODELS_TO_TRY = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+];
 
-const analyzeResponseSchema = {
+const analyzedItemSchema = {
   type: Type.OBJECT,
   properties: {
-    items: {
-      type: Type.ARRAY,
-      description: "Extracted grocery or food items.",
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          name: {
-            type: Type.STRING,
-            description:
-              "Clean, normalized food item name, with brand first if present (e.g., 'Tomatoes', 'Whole Milk', 'Yoghurt')",
-          },
-          category: {
-            type: Type.STRING,
-            enum: ["Fridge", "Freezer", "Pantry"],
-            description: "Storage location for this item",
-          },
-          unopenedShelfLifeDays: {
-            type: Type.INTEGER,
-            description: "Estimated days until spoilage while unopened",
-          },
-          openedShelfLifeDays: {
-            type: Type.INTEGER,
-            description: "Estimated days until spoilage once opened",
-          },
-          spatialHint: {
-            type: Type.STRING,
-            description:
-              "For Pantry items, a short tip on where to store/find it (e.g., 'Eye-level dry goods shelf')",
-          },
-          freshnessScore: {
-            type: Type.INTEGER,
-            description: "1-10 freshness scale (10 = peak fresh, 1 = spoiled)",
-          },
-        },
-        required: [
-          "name",
-          "category",
-          "unopenedShelfLifeDays",
-          "openedShelfLifeDays",
-          "freshnessScore",
-        ],
-      },
+    name: {
+      type: Type.STRING,
+      description: "Clean food item name",
+    },
+    category: {
+      type: Type.STRING,
+      enum: ["Fridge", "Freezer", "Pantry"],
+      description: "Best storage category for the item",
+    },
+    unopenedShelfLifeDays: {
+      type: Type.INTEGER,
+      description: "Estimated shelf life in days when unopened",
+    },
+    openedShelfLifeDays: {
+      type: Type.INTEGER,
+      description: "Estimated shelf life in days after opening (0 if not applicable)",
+    },
+    spatialHint: {
+      type: Type.STRING,
+      description: "Optional brief storage location tip",
+    },
+    freshnessScore: {
+      type: Type.INTEGER,
+      description: "Freshness score from 1 (spoiled) to 10 (peak freshness)",
     },
   },
-  required: ["items"],
+  required: [
+    "name",
+    "category",
+    "unopenedShelfLifeDays",
+    "openedShelfLifeDays",
+    "freshnessScore",
+  ],
 };
 
+const itemsResponseSchema = {
+  type: Type.ARRAY,
+  description: "Extracted food items with shelf-life and freshness estimates.",
+  items: analyzedItemSchema,
+};
+
+interface AnalyzeRequestBody {
+  mode?: "receipt" | "voice" | "freshness_check";
+  textInput?: string;
+  imageBase64?: string;
+  mimeType?: string;
+  images?: Array<{ base64: string; mimeType: string }>;
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
+}
+
 async function generateWithRetry(
-  contents: Array<string | Part>,
+  contents: ContentListUnion,
   config: GenerateContentConfig
 ) {
   let lastError: unknown;
@@ -76,17 +89,13 @@ async function generateWithRetry(
         });
       } catch (err: unknown) {
         lastError = err;
-        const message = err instanceof Error ? err.message : String(err);
-        const isTransient =
-          message.includes("503") ||
-          message.includes("UNAVAILABLE") ||
-          message.includes("429") ||
-          message.includes("RESOURCE_EXHAUSTED");
-
-        if (!isTransient || attempt === 1) {
+        // Fail fast on 429 quota limits and jump immediately to the next model
+        if (isQuotaError(err)) {
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
       }
     }
   }
@@ -96,95 +105,93 @@ async function generateWithRetry(
 
 export async function POST(req: Request) {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    const body = (await req.json()) as AnalyzeRequestBody;
+    const mode = body.mode;
+
+    if (mode !== "receipt" && mode !== "voice" && mode !== "freshness_check") {
       return NextResponse.json(
-        { error: "GEMINI_API_KEY is not configured" },
-        { status: 500 }
+        { error: "Invalid mode. Expected receipt, voice, or freshness_check." },
+        { status: 400 }
       );
     }
 
-    const body = (await req.json()) as {
-      mode?: string;
-      textInput?: string;
-      imageBase64?: string;
-      mimeType?: string;
-      images?: Array<{ base64?: string; mimeType?: string }>;
-    };
+    const parts: Part[] = [];
 
-    const { mode, textInput, imageBase64, mimeType, images } = body;
-
-    let prompt = "";
-    if (mode === "receipt" || mode === "voice") {
-      prompt = `You are a kitchen inventory assistant. Extract every food or grocery item from the user's typed text, voice transcript, or image(s).
-Even if the input is just a few words separated by commas or "and" (for example: "tomatoes, milk and yoghurt"), extract every single food item into the "items" array.
-Ignore non-food items.
-For each item, estimate realistic unopenedShelfLifeDays and openedShelfLifeDays, choose category ("Fridge", "Freezer", or "Pantry"), set freshnessScore (1-10, default 9 for newly bought items), and include a short spatialHint if category is "Pantry".`;
-    } else if (mode === "freshness_check") {
-      prompt =
-        'Inspect this food item visually for signs of ripening, wilting, bruising, or spoilage. Return one item in "items" with an updated unopenedShelfLifeDays representing remaining days of freshness, openedShelfLifeDays, category, and freshnessScore (1-10).';
-    } else {
-      return NextResponse.json({ error: "Invalid mode" }, { status: 400 });
-    }
-
-    const contents: Array<string | Part> = [prompt];
-
-    if (typeof textInput === "string" && textInput.trim().length > 0) {
-      contents.push(`User grocery list: ${textInput.trim()}`);
-    }
-
-    if (Array.isArray(images)) {
-      for (const img of images) {
-        if (img?.base64) {
-          contents.push({
-            inlineData: {
-              data: img.base64,
-              mimeType: img.mimeType || "image/jpeg",
-            },
-          });
-        }
+    if (mode === "freshness_check") {
+      if (!body.imageBase64) {
+        return NextResponse.json(
+          { error: "Image data is required for freshness_check." },
+          { status: 400 }
+        );
       }
-    } else if (imageBase64) {
-      contents.push({
+      parts.push({
         inlineData: {
-          data: imageBase64,
-          mimeType: mimeType || "image/jpeg",
+          data: body.imageBase64,
+          mimeType: body.mimeType || "image/jpeg",
         },
+      });
+      parts.push({
+        text: "Assess the visual freshness of this food item on a scale of 1 to 10, and estimate unopenedShelfLifeDays as the remaining days until spoilage. Return a single-item array matching the schema.",
+      });
+    } else if (mode === "receipt") {
+      const encodedImages =
+        Array.isArray(body.images) && body.images.length > 0
+          ? body.images
+          : body.imageBase64
+          ? [{ base64: body.imageBase64, mimeType: body.mimeType || "image/jpeg" }]
+          : [];
+
+      if (encodedImages.length === 0) {
+        return NextResponse.json(
+          { error: "At least one image is required for receipt mode." },
+          { status: 400 }
+        );
+      }
+
+      for (const img of encodedImages) {
+        parts.push({
+          inlineData: {
+            data: img.base64,
+            mimeType: img.mimeType || "image/jpeg",
+          },
+        });
+      }
+      parts.push({
+        text: "Extract all food and grocery items from the receipt or photo(s). Categorize each as Fridge, Freezer, or Pantry, estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.",
+      });
+    } else {
+      const textInput = (body.textInput || "").trim();
+      if (!textInput) {
+        return NextResponse.json(
+          { error: "Text input is required for voice/text mode." },
+          { status: 400 }
+        );
+      }
+      parts.push({
+        text: `Extract all food and grocery items mentioned in this text: "${textInput}". Categorize each as Fridge, Freezer, or Pantry, estimate unopenedShelfLifeDays and openedShelfLifeDays, include a concise spatialHint if helpful, and set freshnessScore from 1 to 10.`,
       });
     }
 
-    const response = await generateWithRetry(contents, {
+    const response = await generateWithRetry(parts, {
       responseMimeType: "application/json",
-      responseSchema: analyzeResponseSchema,
+      responseSchema: itemsResponseSchema,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
+      },
     });
 
-    const rawText = (response.text || "{}").trim();
-    const cleanedText = rawText
-      .replace(/^```json\s*/i, "")
-      .replace(/^```\s*/i, "")
-      .replace(/\s*```$/i, "");
-
-    const parsed: unknown = JSON.parse(cleanedText);
-    const parsedObj =
-      typeof parsed === "object" && parsed !== null
-        ? (parsed as Record<string, unknown>)
-        : null;
-
-    const items = Array.isArray(parsedObj?.items)
-      ? parsedObj.items
-      : Array.isArray(parsed)
-      ? parsed
-      : [];
-
-    if (items.length === 0) {
-      console.warn("Analyze returned empty items. Raw model output:", rawText);
-    }
-
+    const items = JSON.parse(response.text || "[]");
     return NextResponse.json({ items });
   } catch (error: unknown) {
-    console.error("Gemini API Error:", error);
+    console.error("Analyze API Error:", error);
+    const quotaHit = isQuotaError(error);
     return NextResponse.json(
-      { error: "Failed to process input" },
-      { status: 500 }
+      {
+        error: quotaHit
+          ? "Gemini API quota exceeded across models. Wait a bit or enable billing in Google AI Studio."
+          : "Failed to process input",
+      },
+      { status: quotaHit ? 429 : 500 }
     );
   }
 }

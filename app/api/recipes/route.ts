@@ -1,7 +1,19 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type ContentListUnion,
+  type GenerateContentConfig,
+} from "@google/genai";
 import { NextResponse } from "next/server";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+const MODELS_TO_TRY = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.6-flash",
+];
 
 const recipesSchema = {
   type: Type.ARRAY,
@@ -20,7 +32,8 @@ const recipesSchema = {
       usedIngredients: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
-        description: "Expiring or ghost pantry items from the user's kitchen used in this recipe",
+        description:
+          "Expiring or ghost pantry items from the user's kitchen used in this recipe",
       },
       steps: {
         type: Type.ARRAY,
@@ -38,14 +51,55 @@ interface RecipeRequestBody {
   allItems?: string[];
 }
 
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
+}
+
+async function generateWithRetry(
+  contents: ContentListUnion,
+  config: GenerateContentConfig
+) {
+  let lastError: unknown;
+
+  for (const model of MODELS_TO_TRY) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents,
+          config,
+        });
+      } catch (err: unknown) {
+        lastError = err;
+        // Fail fast on 429 quota limits and jump immediately to the next model
+        if (isQuotaError(err)) {
+          break;
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as RecipeRequestBody;
-    const expiringItems = Array.isArray(body.expiringItems) ? body.expiringItems : [];
+    const expiringItems = Array.isArray(body.expiringItems)
+      ? body.expiringItems
+      : [];
     const ghostItems = Array.isArray(body.ghostItems) ? body.ghostItems : [];
     const allItems = Array.isArray(body.allItems) ? body.allItems : [];
 
-    if (expiringItems.length === 0 && ghostItems.length === 0 && allItems.length === 0) {
+    if (
+      expiringItems.length === 0 &&
+      ghostItems.length === 0 &&
+      allItems.length === 0
+    ) {
       return NextResponse.json(
         { error: "Provide at least one kitchen item to generate recipes." },
         { status: 400 }
@@ -61,19 +115,26 @@ export async function POST(req: Request) {
       `Other available items: ${allItems.length > 0 ? allItems.join(", ") : "None"}`,
     ].join("\n");
 
-    const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: recipesSchema,
+    const response = await generateWithRetry(prompt, {
+      responseMimeType: "application/json",
+      responseSchema: recipesSchema,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
       },
     });
 
     const recipes = JSON.parse(response.text || "[]");
     return NextResponse.json({ recipes });
-  } catch (error) {
+  } catch (error: unknown) {
     console.error("Recipe API Error:", error);
-    return NextResponse.json({ error: "Failed to generate recipes" }, { status: 500 });
+    const quotaHit = isQuotaError(error);
+    return NextResponse.json(
+      {
+        error: quotaHit
+          ? "Gemini API quota exceeded across models. Wait a bit or enable billing in Google AI Studio."
+          : "Failed to generate recipes",
+      },
+      { status: quotaHit ? 429 : 500 }
+    );
   }
 }
